@@ -124,6 +124,10 @@ class Detector:
         self.conf, self.cooldown, self.always, self.live, self.movement = conf, cooldown, always_check, live, movement
         self.last_alert = -1e12; self.hits = []; self.found = 0; self.moves = 0; self.mv_spots = []
         self.reset()
+    def new_pass(self):
+        """Before checking footage again from an earlier time (e.g. the full check after a quick pass)."""
+        self.last_alert = -1e12; self.hits = []; self.mv_spots = []; self.last_mv = -1e12
+        self.reset()
     def reset(self):
         self.prev = None; self.active_until = -1e12; self.last_check = -1e12
         self.mbg = None; self.tracks = []; self.block_until = -1e12
@@ -187,7 +191,9 @@ class Detector:
         mode = getattr(self, 'mode_tag', None) or ('LIVE' if self.live else 'REC')
         mode += ('M' if movement else 'D' if kind == 'dog' else '')
         # do not save the same visit twice (e.g. when the same hours are searched again)
-        stamp_re = re.compile(re.escape(self.name) + r'_' + mode + r'_(\d{4}-\d{2}-\d{2}_\d{6})_[\d.]+\.jpg$')
+        # (a cat photo and a "dog or cat" photo of the same moment are the same visit)
+        same = re.escape(mode) if movement else re.escape(mode.rstrip('D')) + 'D?'
+        stamp_re = re.compile(re.escape(self.name) + r'_' + same + r'_(\d{4}-\d{2}-\d{2}_\d{6})_[\d.]+\.jpg$')
         for f in os.listdir(d):
             mm = stamp_re.match(f)
             if mm and abs(time.mktime(time.strptime(mm.group(1), '%Y-%m-%d_%H%M%S')) - t) < 60:
@@ -271,8 +277,10 @@ def tapo_download(tapo, s, e, tc, folder):
     return p if os.path.exists(p) else None
 
 # ---------- TP-Link VIGI recorded-video playback (same method used to search our own cameras) ----------
-def vigi_stream(ip, user, pw, start, wall, sink, scale='4/1', client_id=17):
-    """Streams recorded video starting at `start` (epoch) for `wall` seconds into sink(bytes). Returns (bytes, last_error_code)."""
+def vigi_stream(ip, user, pw, start, wall, sink, scale='4/1', client_id=17, event_filter=0, info=None):
+    """Streams recorded video starting at `start` (epoch) for `wall` seconds into sink(bytes). Returns (bytes, last_error_code).
+    event_filter=1 plays only the moments the camera marked as motion, skipping everything in between.
+    info['finished'] is set when the camera says there is nothing more to play (for that day)."""
     import urllib.parse as up, websockets
     ctx = ssl.create_default_context(); ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
     md5 = lambda s: hashlib.md5(s.encode()).hexdigest()
@@ -292,7 +300,7 @@ def vigi_stream(ip, user, pw, start, wall, sink, scale='4/1', client_id=17):
             m = json.loads(await ws.recv())
             await ws.send(json.dumps({'type': 'request', 'seq': 0, 'params': {'method': 'do', 'authenticate': auth(m['params'])}}))
             await ws.send(mp({'type': 'request', 'seq': 0, 'params': {'method': 'get', 'playback': {'client_id': client_id, 'scale': scale, 'channels': [0],
-                              'event_type': [1], 'event_filter': 0, 'start_time': str(int(start))}}}))
+                              'event_type': [1], 'event_filter': event_filter, 'start_time': str(int(start))}}}))
             t0 = time.time()
             while time.time() - t0 < wall:
                 try: m = await asyncio.wait_for(ws.recv(), 10)
@@ -303,9 +311,15 @@ def vigi_stream(ip, user, pw, start, wall, sink, scale='4/1', client_id=17):
                     elif b'application/json' in hd:
                         mm = re.search(rb'"error_code":\s*(-?\d+)', m[i + 4:])
                         if mm: err = int(mm.group(1))
+                        if b'"finished"' in m[i + 4:]:
+                            if info is not None: info['finished'] = True
+                            break
                 else:
                     mm = re.search(r'"error_code":\s*(-?\d+)', m)
                     if mm: err = int(mm.group(1))
+                    if '"finished"' in m:
+                        if info is not None: info['finished'] = True
+                        break
         return nb, err
     try:
         return asyncio.run(run())
@@ -366,6 +380,39 @@ def files_mode(a, det):
     pr.act(f'Finished: {plural(det.found, "possible cat photo")} found in {plural(len(files), "file")}')
     notify('Cat Watch', f'Video files checked: {plural(det.found, "possible cat photo")}')
 
+def tapo_quick_pass(a, det, tapo, tc, items, pr, folder, only=False):
+    """Tapo cameras keep a list of motion events: download just those moments and check them first.
+    Returns the parts already checked, so the full check skips them. Empty when the camera has no event list."""
+    try:
+        evs, day = [], a.frm
+        while day < a.to:                                # one day at a time: the camera answers up to 1000 events per question
+            q = min(a.to, day + 86400)
+            evs += [(float(x['start_time']), float(x['end_time'])) for x in (tapo.getEvents(int(day - tc), int(q - tc)) or [])]
+            day = q
+        win = event_windows(evs, [(s + tc, e + tc) for s, e in items], a.frm, a.to, most=None if only else 0.8)
+    except Exception as ex:
+        pr.act(('The camera did not give its motion events. Use a full search instead: ' if only else
+                'The camera did not give its motion events, so all the footage is checked: ') + repr(ex)[:80]); return []
+    if not win: return []
+    pr.act(f'Quick pass: the camera marked {plural(len(win), "motion event")} ({round(sum(e - s for s, e in win) / 60)} min of video). Checking those first')
+    before = det.found; done = []
+    for n, (ws, we) in enumerate(win, 1):
+        pr.P(msg=f'Quick pass: motion event {n} of {len(win)} ({pr.fmt(ws)})')
+        try: path = tapo_download(tapo, int(ws - tc), int(we - tc), tc, folder)
+        except Exception: path = None
+        if not path: continue                            # the full check covers it
+        try:
+            check_file(path, ws, det, step=1.0, stop_at=we - 0.01)
+            done.append((ws, we))
+        finally:
+            try: os.remove(path)
+            except Exception: pass
+    det.new_pass()
+    new = det.found - before
+    pr.act(f'Quick pass done: {plural(new, "possible cat")} in the motion events' + ('' if only else '. Now checking all the other footage'))
+    if new and not only: notify('Cat Watch', f'Quick pass found {plural(new, "possible cat photo")}. Still checking the rest')
+    return merge_spans(done)
+
 def tapo_history(a, det, cfg):
     """Searches a Tapo camera's memory card: lists its recordings, downloads each one locally and checks it."""
     pr = Progress(os.path.join(a.out, f'search_{a.cam or "default"}.json'), det, a.frm, a.to)
@@ -378,18 +425,31 @@ def tapo_history(a, det, cfg):
         return
     pr.act(f'The camera has {plural(len(items), "recording")} in this period')
     folder = os.path.join(a.out, '_tapo'); os.makedirs(folder, exist_ok=True)
+    if getattr(a, 'events_only', False): pr.P(events_only=True)
+    win = tapo_quick_pass(a, det, tapo, tc, items, pr, folder, only=bool(getattr(a, 'events_only', False)))
+    if getattr(a, 'events_only', False):
+        if not win: pr.act('The camera gave no motion events here. Use a full search to check this footage')
+        pr.P(status='done', pos=a.to, msg='Finished (motion moments only)', finished=time.time(), eta=0)
+        pr.act(f'Finished: {plural(det.found, "possible cat photo")} found. Footage without motion was not checked')
+        notify('Cat Watch', f'Quick check finished: {plural(det.found, "possible cat photo")}')
+        return
     started = time.time()
     for n, (s, e) in enumerate(items, 1):
         rs = s + tc
+        parts = minus((max(rs, a.frm), min(e + tc, a.to)), win)
         pr.P(msg=f'Downloading recording {n} of {len(items)} ({pr.fmt(rs)})', pos=max(a.frm, rs))
+        before = det.found
+        if not parts:
+            pr.act(f'Checked {pr.fmt(rs)} - {pr.fmt(e + tc)}: all of it in the quick pass'); continue
         try:
             path = tapo_download(tapo, s, e, tc, folder)
         except Exception as ex:
             pr.act(f'Could not download the recording at {pr.fmt(rs)}: ' + repr(ex)[:100]); gap_at(pr, rs); continue
         if not path: pr.act(f'Recording at {pr.fmt(rs)} is still being written, skipped'); gap_at(pr, rs); continue
-        before = det.found
         pr.P(msg=f'Checking recording {n} of {len(items)} ({pr.fmt(rs)})')
-        check_file(path, rs, det, step=1.0, stop_at=a.to, progress=lambda t: pr.P(pos=t), start_at=a.frm)
+        end = min(e + tc, a.to)
+        for ps, pe in parts:
+            check_file(path, rs, det, step=1.0, stop_at=pe if pe >= end else pe - 0.01, progress=lambda t: pr.P(pos=t), start_at=ps)
         try: os.remove(path)
         except Exception: pass
         el = time.time() - started; cov = max(1, (e + tc) - a.frm)
@@ -433,22 +493,24 @@ def _hik_parse(v, off):
         return calendar.timegm(naive) - sign * (int(z[1:3]) * 3600 + int(z[-2:]) * 60)
     if off is None: return time.mktime(naive)     # camera clock assumed to match this computer
     return calendar.timegm(naive) - off           # camera wall clock -> real time
-def hik_recordings(cfg, frm, to):
-    """Lists recorded segments (start, end, playbackURI) for one channel between frm and to."""
+CONTINUOUS = {'CMR', 'TIMING', 'CONTINUOUS', 'MANUAL', 'COMMAND', 'ALLRECORD', ''}
+EVENT_KINDS = ('AllEvent', 'MOTION', 'VMD', 'ALARM', 'EDR', 'ALARMORMOTION', 'ALARMANDMOTION', 'SMART')
+
+def _hik_search(cfg, frm, to, auth, off, kind=''):
+    """One recording search. kind '' lists everything; otherwise only that record type (if the camera supports it).
+    Returns (start, end, playbackURI, record type) for each recording."""
     import requests, uuid
-    from requests.auth import HTTPDigestAuth
     from xml.sax.saxutils import unescape
-    auth = HTTPDigestAuth(cfg.get('user', 'admin'), cfg['pw'])
-    off = _hik_offset(cfg, auth)
     track = f"{_hik_channel(cfg)}01"
     sid = str(uuid.uuid4()).upper()               # the same searchID for every page of one search
+    desc = '//recordType.meta.std-cgi.com' + (f'/{kind}' if kind else '')
     items, seen, pos = [], set(), 0
     for _ in range(200):                          # at most 10,000 recordings; never loop forever
         body = ('<?xml version="1.0" encoding="utf-8"?><CMSearchDescription>'
                 f'<searchID>{sid}</searchID><trackList><trackID>{track}</trackID></trackList>'
                 f'<timeSpanList><timeSpan><startTime>{_hik_time(frm, off)}</startTime><endTime>{_hik_time(to, off)}</endTime></timeSpan></timeSpanList>'
                 f'<maxResults>50</maxResults><searchResultPostion>{pos}</searchResultPostion>'
-                '<metadataList><metadataDescriptor>//recordType.meta.std-cgi.com</metadataDescriptor></metadataList></CMSearchDescription>')
+                f'<metadataList><metadataDescriptor>{desc}</metadataDescriptor></metadataList></CMSearchDescription>')
         r = requests.post(_hik_base(cfg) + '/ISAPI/ContentMgmt/search', data=body.encode(), auth=auth, timeout=30,
                           headers={'Content-Type': 'application/xml'})
         if r.status_code == 401: raise RuntimeError('the camera refused the username or password')
@@ -459,12 +521,73 @@ def hik_recordings(cfg, frm, to):
         for it in found:
             s = re.search(r'<startTime>([^<]+)</startTime>', it); e = re.search(r'<endTime>([^<]+)</endTime>', it)
             u = re.search(r'<playbackURI>([^<]+)</playbackURI>', it)
+            k = re.search(r'recordType\.meta\.std-cgi\.com/(\w+)', it)
             if s and e and u:
                 key = (_hik_parse(s.group(1), off), _hik_parse(e.group(1), off), unescape(u.group(1)))
-                if key not in seen: seen.add(key); items.append(key); new += 1
+                if key not in seen: seen.add(key); items.append(key + (k.group(1) if k else '',)); new += 1
         pos += len(found)
         if 'MORE' not in txt or not new: break
     return sorted(items)
+
+def _hik_auth(cfg):
+    from requests.auth import HTTPDigestAuth
+    auth = HTTPDigestAuth(cfg.get('user', 'admin'), cfg['pw'])
+    return auth, _hik_offset(cfg, auth)
+
+def hik_segments(cfg, frm, to):
+    """All recordings for one channel between frm and to: (start, end, playbackURI, record type)."""
+    auth, off = _hik_auth(cfg)
+    return _hik_search(cfg, frm, to, auth, off)
+
+def hik_recordings(cfg, frm, to):
+    """Lists recorded segments (start, end, playbackURI) for one channel between frm and to."""
+    return [x[:3] for x in hik_segments(cfg, frm, to)]
+
+def merge_spans(spans, pad=0.0, lo=None, hi=None):
+    """Joins overlapping (start, end) times, widened by pad seconds and kept inside lo..hi."""
+    out = []
+    for s, e in sorted((s - pad, e + pad) for s, e in spans):
+        if lo is not None: s = max(s, lo)
+        if hi is not None: e = min(e, hi)
+        if e <= s: continue
+        if out and s <= out[-1][1]: out[-1][1] = max(out[-1][1], e)
+        else: out.append([s, e])
+    return [tuple(x) for x in out]
+
+def hik_events(cfg, frm, to, segs):
+    """Times the camera marked as an event (motion, alarm, line crossing...). Empty when it only records continuously,
+    or when it ignores the event filter, so the caller then simply checks everything."""
+    ev = [(s, e) for s, e, _, k in segs if k.upper() not in CONTINUOUS]
+    whole = {(s, e) for s, e, _, _ in segs}
+    try: auth, off = _hik_auth(cfg)
+    except Exception: return []
+    for kind in EVENT_KINDS:
+        try: got = _hik_search(cfg, frm, to, auth, off, kind)
+        except Exception: continue
+        got = [(s, e) for s, e, _, k in got if k.upper() not in CONTINUOUS or not k]
+        if got and set(got) == whole and not ev: continue      # the camera ignored the filter and listed everything
+        ev += got
+        if kind == 'AllEvent' and got: break                   # one search already covered every event type
+    return ev
+
+def event_windows(events, segs, frm, to, pad=10.0, most=0.8):
+    """The parts worth checking first: each event plus pad seconds either side. None when that would not save time
+    (events cover more than `most` of the footage); most=None always returns them (the "motion moments only" search)."""
+    win = merge_spans(events, pad, frm, to)
+    total = sum(e - s for s, e in merge_spans([(s, e) for s, e, *_ in segs], 0, frm, to))
+    if not win or total <= 0: return []
+    if most is not None and sum(e - s for s, e in win) > most * total: return []
+    return win
+
+def minus(span, holes):
+    """The parts of span that are not covered by holes."""
+    s, e = span; out = []
+    for hs, he in holes:
+        if he <= s or hs >= e: continue
+        if hs > s: out.append((s, hs))
+        s = max(s, he)
+    if s < e: out.append((s, e))
+    return out
 def hik_download(cfg, uri, path):
     import requests
     from requests.auth import HTTPDigestAuth
@@ -483,8 +606,9 @@ def gap_at(pr, t):
     except Exception: g = None
     if g is None or t < g: pr.P(gap=t)
 
-def segment_history(a, det, label, lister, downloader):
-    """Search for cameras that hand over whole recordings: list them, download each one locally, check it, delete it."""
+def segment_history(a, det, label, lister, downloader, events=None, only=False):
+    """Search for cameras that hand over whole recordings: list them, download each one locally, check it, delete it.
+    When the camera marks events (motion, alarm...), those moments are checked first, then all the other footage."""
     pr = Progress(os.path.join(a.out, f'search_{a.cam or "default"}.json'), det, a.frm, a.to)
     pr.P(started=time.time(), msg=f'Asking the {label} camera for its list of recordings...')
     try:
@@ -495,28 +619,205 @@ def segment_history(a, det, label, lister, downloader):
         return
     pr.act(f'The camera has {plural(len(items), "recording")} in this period')
     folder = os.path.join(a.out, '_download'); os.makedirs(folder, exist_ok=True)
-    started = time.time()
-    for n, (s, e, ref) in enumerate(items, 1):
-        pr.P(msg=f'Downloading recording {n} of {len(items)} ({pr.fmt(s)})', pos=max(a.frm, s))
+
+    def fetch(s, ref):
+        """Downloads one recording; returns (path to delete, file to check or None)."""
         path = os.path.join(folder, f'rec_{safe_name(a.cam or "cam", "cam")}_{os.getpid()}_{int(s)}.mp4')
-        before = det.found
         try:
+            got = downloader(ref, path)
+        except Exception as ex:
+            pr.act(f'Could not download the recording at {pr.fmt(s)}: ' + repr(ex)[:100]); return path, None
+        if not got: pr.act(f'Recording at {pr.fmt(s)} could not be downloaded (still being written?), skipped')
+        return path, got
+    def drop(path):
+        try: os.remove(path)
+        except Exception: pass
+
+    if only: pr.P(events_only=True)
+    # 1. quick pass: only the moments the camera marked as events
+    win = []
+    if events:
+        pr.P(msg='Asking the camera which moments it marked as events (motion, alarm)...')
+        try: win = event_windows(events(items), items, a.frm, a.to, most=None if only else 0.8)
+        except Exception as ex: pr.act('Could not read the camera events, checking everything: ' + repr(ex)[:100])
+        if win:
+            secs = sum(e - s for s, e in win)
+            pr.act(f'Quick pass: the camera marked {plural(len(win), "event")} ({round(secs / 60)} min of video). Checking those first')
+            before = det.found; done = []
+            todo = [(it, [w for w in win if w[0] < it[1] and w[1] > it[0]]) for it in items]
+            todo = [(it, ws) for it, ws in todo if ws]
+            for n, ((s, e, ref, *_), ws) in enumerate(todo, 1):
+                pr.P(msg=f'Quick pass: event recording {n} of {len(todo)} ({pr.fmt(ws[0][0])})')
+                path, got = fetch(s, ref)
+                try:
+                    if not got: continue                 # the full pass below tries this recording again
+                    for ws_, we_ in ws:
+                        f0 = det.found
+                        check_file(got, s, det, step=1.0, start_at=max(ws_, s), stop_at=min(we_, e) - 0.01)   # the full pass starts at we_
+                        done.append((max(ws_, s), min(we_, e)))
+                        if det.found > f0: pr.act(f'Quick pass: {plural(det.found - f0, "possible cat")} at {pr.fmt(ws_)}')
+                finally: drop(path)
+            win = merge_spans(done); det.new_pass()
+            pr.act(f'Quick pass done: {plural(det.found - before, "possible cat")} in the events' + ('' if only else '. Now checking all the other footage'))
+            if det.found > before and not only: notify('Cat Watch', f'Quick pass found {plural(det.found - before, "possible cat photo")}. Still checking the rest')
+        else:
+            pr.act('The camera marked no separate events here. Use a full search to check this footage' if only else
+                   'The camera marked no separate events here, so all the footage is checked')
+
+    if only:                                             # "motion moments only": stop here
+        pr.P(status='done', pos=a.to, msg='Finished (event moments only)', finished=time.time(), eta=0)
+        pr.act(f'Finished: {plural(det.found, "possible cat photo")} found. Footage without events was not checked')
+        notify('Cat Watch', f'Quick check finished: {plural(det.found, "possible cat photo")}')
+        return
+    # 2. everything else, in time order (this is what moves "checked up to" forward)
+    started = time.time()
+    for n, (s, e, ref, *_) in enumerate(items, 1):
+        parts = minus((max(s, a.frm), min(e, a.to)), win)
+        pr.P(msg=f'Downloading recording {n} of {len(items)} ({pr.fmt(s)})', pos=max(a.frm, s))
+        before = det.found
+        if parts:
+            path, got = fetch(s, ref)
             try:
-                got = downloader(ref, path)
-            except Exception as ex:
-                pr.act(f'Could not download the recording at {pr.fmt(s)}: ' + repr(ex)[:100]); gap_at(pr, s); continue
-            if not got: pr.act(f'Recording at {pr.fmt(s)} could not be downloaded (still being written?), skipped'); gap_at(pr, s); continue
-            pr.P(msg=f'Checking recording {n} of {len(items)} ({pr.fmt(s)})')
-            check_file(got, s, det, step=1.0, stop_at=a.to, progress=lambda t: pr.P(pos=t), start_at=a.frm)
-        finally:
-            try: os.remove(path)
-            except Exception: pass
+                if not got: gap_at(pr, s); continue
+                pr.P(msg=f'Checking recording {n} of {len(items)} ({pr.fmt(s)})')
+                end = min(e, a.to)
+                for ps, pe in parts:                     # a part that stops at a quick-pass window leaves its first second to it
+                    check_file(got, s, det, step=1.0, stop_at=pe if pe >= end else pe - 0.01, progress=lambda t: pr.P(pos=t), start_at=ps)
+            finally: drop(path)
         el = time.time() - started; cov = max(1, min(e, a.to) - a.frm)
         pr.P(pos=min(e, a.to), eta=max(0, (a.to - min(e, a.to)) * el / cov))
-        pr.act(f'Checked {pr.fmt(max(s, a.frm))} - {pr.fmt(min(e, a.to))}: ' + (plural(det.found - before, 'possible cat') if det.found - before else 'no cats'))
+        pr.act(f'Checked {pr.fmt(max(s, a.frm))} - {pr.fmt(min(e, a.to))}: ' + (plural(det.found - before, 'possible cat') if det.found - before else 'no cats')
+               + ('' if parts else ' (all of it in the quick pass)'))
     pr.P(status='done', pos=a.to, msg='Finished', finished=time.time(), eta=0)
     pr.act(f'Finished: {plural(det.found, "possible cat photo")} found')
     notify('Cat Watch', f'Search finished: {plural(det.found, "possible cat photo")}')
+
+CLOCK_TPL = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'vigi_clock.npz')
+class ClockReader:
+    """Reads the time (HH:MM:SS) from the clock TP-Link VIGI cameras print at the top left of every recording.
+    Needed for the quick pass, where the camera jumps from one motion event to the next without saying when each one is.
+    The digit shapes (vigi_clock.npz) were learned from VIGI footage; frames are read at 1280x720."""
+    POS = (16, 17, 19, 20, 22, 23)                # character positions of HH MM SS in "2026-11-21 Sat. 08:09:35"
+    X0, P, Y0, Y1, CY = 125.5, 15.7, 36, 74, 19
+    SHIFTS = [(dx, dy) for dx in (-1.5, -0.75, 0, 0.75, 1.5) for dy in (-1, 0, 1)]
+    def __init__(self, path=CLOCK_TPL):
+        import cv2
+        self.cv2 = cv2
+        z = np.load(path); self.tpl = np.stack([z[f'd{d}'].ravel() for d in range(10)])
+        self.k = cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7))
+    def read(self, rgb):
+        """Seconds since midnight shown on the frame, or None when the clock cannot be read with confidence."""
+        cv2 = self.cv2
+        if rgb.shape[1] != 1280 or rgb.shape[0] != 720: rgb = cv2.resize(rgb, (1280, 720), interpolation=cv2.INTER_AREA)
+        band = cv2.cvtColor(np.ascontiguousarray(rgb[self.Y0:self.Y1]), cv2.COLOR_RGB2GRAY).astype(np.float32)
+        th = cv2.morphologyEx(band, cv2.MORPH_TOPHAT, self.k)               # thin bright strokes only
+        b = (np.clip((band - 200) / 55, 0, 1) * np.clip(th / 20, 0, 1)).astype(np.float32)   # and pure white
+        digits, margin = [], 1.0
+        for i in self.POS:
+            cells = []
+            for dx, dy in self.SHIFTS:
+                c = cv2.getRectSubPix(b, (14, 20), (self.X0 + i * self.P + self.P / 2 + dx, self.CY + dy)).ravel()
+                c = c - c.mean(); n = np.linalg.norm(c)
+                cells.append(c / n if n > 1e-6 else c)
+            sc = (np.stack(cells) @ self.tpl.T).max(0)
+            o = np.argsort(sc); digits.append(int(o[-1])); margin = min(margin, float(sc[o[-1]] - sc[o[-2]]))
+        hh, mm, ss = digits[0] * 10 + digits[1], digits[2] * 10 + digits[3], digits[4] * 10 + digits[5]
+        if hh > 23 or mm > 59 or ss > 59 or margin < 0.02: return None
+        return hh * 3600 + mm * 60 + ss
+
+QUICK_MIN = float(os.environ.get('CATWATCH_QUICK_MIN', 7200))   # only searches at least this long get a quick pass
+
+def timed_frames(frames_iter, read, day0, lo, hi, step):
+    """Gives each frame of a motion-only playback its real time, from the clock printed on it.
+    A reading counts only when the frame before or after agrees with it (within 12 s), so a single misread is ignored;
+    frames whose clock cannot be read get the time of the frame before plus `step`. Yields (frame, time)."""
+    last = None; pend = None
+    def ok(t, other): return t is not None and other is not None and -10 <= other - t <= 12
+    def settle(fr, t, nxt):
+        nonlocal last
+        good = t is not None and ((last is not None and -10 <= t - last <= 12) or ok(t, nxt))
+        tt = t if good else (last + step if last is not None else None)
+        if tt is not None: last = tt
+        return tt
+    for fr in frames_iter:
+        s = read(fr); t = day0 + s if s is not None else None
+        if t is not None and not (lo <= t < hi): t = None
+        if pend is not None:
+            tt = settle(pend[0], pend[1], t)
+            if tt is not None: yield pend[0], tt
+        pend = (fr, t)
+    if pend is not None:
+        tt = settle(pend[0], pend[1], None)
+        if tt is not None: yield pend[0], tt
+
+def vigi_quick_pass(a, det, cfg, act, P, only=False):
+    """Plays only the moments the camera marked as motion, day by day, and checks them before the full search.
+    Most cat visits set off motion detection, so they are found within minutes instead of hours.
+    Does not move "checked up to": the full search afterwards still checks every minute.
+    only=True (the "motion moments only" search): nothing follows, so say so, and show progress. Returns True if it ran."""
+    import threading
+    try: reader = ClockReader()
+    except Exception as ex: act('Quick pass not available: ' + repr(ex)[:80]); return False
+    W, H = 1280, 720; n = W * H * 3; scale = 4; step = scale / 2.0
+    fmt = lambda t: datetime.datetime.fromtimestamp(t).strftime('%a %d %b %H:%M')
+    def midnight(t): return datetime.datetime.combine(datetime.date.fromtimestamp(t) + datetime.timedelta(days=1), datetime.time()).timestamp()
+    act('Quick check: only the moments the camera marked as motion' if only else
+        'Quick pass: checking the moments the camera marked as motion first, then all the footage')
+    pos = a.frm; found0 = det.found; events = 0; seconds = 0.0; busy = 0; unread = 0; ok = True
+    while pos < a.to:
+        day_end = midnight(pos); day0 = day_end - 86400
+        P(msg=f'Quick pass: motion on {datetime.datetime.fromtimestamp(pos).strftime("%a %d %b")}, from {fmt(pos)}')
+        ff = subprocess.Popen(['ffmpeg', '-v', 'error', '-f', 'mpegts', '-i', 'pipe:0', '-vf', f'fps=2,scale={W}:{H}', '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-'],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        CHILDREN.append(ff); info = {}; res = {}
+        def feed():
+            try: res['r'] = vigi_stream(cfg['ip'], cfg.get('user', 'admin'), cfg['pw'], pos, 300, ff.stdin.write, f'{scale}/1', event_filter=1, info=info)
+            except Exception as ex: res['r'] = (0, repr(ex)[:80])
+            finally:
+                try: ff.stdin.close()
+                except Exception: pass
+        th = threading.Thread(target=feed, daemon=True); th.start()
+        def raw():
+            while True:
+                b = ff.stdout.read(n)
+                if len(b) < n: return
+                yield np.frombuffer(b, np.uint8).reshape(H, W, 3)
+        det.reset(); got = 0; timed = 0; last = None; past_end = False
+        for fr, t in timed_frames(raw(), reader.read, day0, pos - 60, day_end, step):
+            got += 1
+            if t > a.to: past_end = True; break
+            if last is None or t - last > 12: events += 1
+            elif t > last: seconds += t - last
+            det.feed(fr, t); last = t; timed += 1
+            if only and timed % 20 == 0: P(pos=t, msg=f'Quick check: motion at {fmt(t)}')
+        ff.kill(); th.join(5)
+        nb, err = res.get('r', (0, None))
+        if past_end: break
+        if nb < 50000:                                   # nothing came back
+            if err in (0, '0', None, '') or info.get('finished'): pos = day_end; continue   # no motion left that day
+            busy += 1
+            if busy >= 3:
+                ok = False
+                act('Quick check stopped: the camera is busy. Try again in a few minutes' if only else
+                    'Quick pass stopped: the camera is busy. The full search below still checks everything'); break
+            time.sleep(10); continue
+        busy = 0
+        if timed == 0:
+            unread += 1
+            if unread >= 2:
+                ok = False
+                act("Quick check stopped: could not read the camera's on-screen clock. Use a full search instead" if only else
+                    "Quick pass stopped: could not read the camera's on-screen clock. The full search below still checks everything"); break
+            pos = day_end; continue
+        pos = day_end if info.get('finished') or last is None else max(pos + 1, last + 1)
+    new = det.found - found0
+    if only:
+        act(f'Quick check done: {plural(events, "motion event")} ({round(seconds / 60)} min of video), {plural(new, "possible cat")}. '
+            'Footage without motion was not checked')
+    else:
+        act(f'Quick pass done: {plural(events, "motion event")} ({round(seconds / 60)} min of video), {plural(new, "possible cat")}. Now checking all the footage')
+        if new: notify('Cat Watch', f'Quick pass found {plural(new, "possible cat photo")}. Still checking the rest')
+    return ok
 
 def history(a, det, cfg):
     """Searches past recordings. Video from the camera is checked frame by frame while it is still arriving."""
@@ -541,6 +842,19 @@ def history(a, det, cfg):
     if not os.path.exists(prog): write_json(prog, {'status': 'running', 'from': a.frm, 'to': a.to, 'pos': a.frm, 'found': 0, 'activity': []})
     scale = 4; WALL = 60; started = time.time(); pos = a.frm; fails = 0
     P(started=started)
+    if getattr(a, 'events_only', False):
+        P(events_only=True)
+        try: ran = vigi_quick_pass(a, det, cfg, act, P, only=True)
+        except Exception as ex: ran = False; act('Quick check stopped: ' + repr(ex)[:100])
+        P(status='done' if ran else 'error', pos=a.to if ran else a.frm, finished=time.time(), eta=0,
+          msg='Finished (motion moments only)' if ran else 'The quick check could not run. Use a full search instead')
+        act(f'Finished: {plural(det.found, "possible cat photo")} found')
+        notify('Cat Watch', f'Quick check finished: {plural(det.found, "possible cat photo")}')
+        return
+    if not a.test_chunk and a.to - a.frm >= QUICK_MIN:
+        try: vigi_quick_pass(a, det, cfg, act, P)
+        except Exception as ex: act('Quick pass stopped: ' + repr(ex)[:100])
+        det.new_pass(); started = time.time()
     W, H = 1280, 720; n = W * H * 3
     while pos < a.to:
         base = a.test_start if a.test_chunk else pos
@@ -686,6 +1000,7 @@ def main():
     ap.add_argument('--from', dest='frm', type=float, help='search past recordings starting at this time (epoch seconds)')
     ap.add_argument('--to', type=float, help='end of the search (epoch seconds, default now)')
     ap.add_argument('--cam', help='camera id from the setup (default: the first camera)')
+    ap.add_argument('--events-only', action='store_true', help='search only the moments the camera marked as motion/events (faster, can miss cats)')
     ap.add_argument('--files', nargs='+', help='check these downloaded video files (any camera brand)')
     ap.add_argument('--clip-at', type=float, help=argparse.SUPPRESS); ap.add_argument('--clip-out', help=argparse.SUPPRESS)
     ap.add_argument('--clip-span', type=float, default=10, help=argparse.SUPPRESS)
@@ -724,7 +1039,8 @@ def main():
         b = cfg.get('brand') or ''
         if 'Tapo' in b: tapo_history(a, det, cfg)
         elif 'Hikvision' in b:
-            segment_history(a, det, 'Hikvision', lambda: hik_recordings(cfg, a.frm, a.to), lambda uri, p: hik_download(cfg, uri, p))
+            segment_history(a, det, 'Hikvision', lambda: hik_segments(cfg, a.frm, a.to), lambda uri, p: hik_download(cfg, uri, p),
+                            events=lambda segs: hik_events(cfg, a.frm, a.to, segs), only=a.events_only)
         else: history(a, det, cfg)
         return
     if not a.source: sys.exit('No camera set up yet. Run: python setup.py   (or pass --source)')

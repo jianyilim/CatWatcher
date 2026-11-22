@@ -25,10 +25,10 @@ Helps find a missing cat using your **own** home cameras, entirely on your **own
 ## Camera notes
 
 - **Network discovery:** automatically scans your active Wi-Fi/Ethernet subnet (`en0`/LAN) and ignores VPN/point-to-point tunnel interfaces (`utun` etc.), so cameras are still found when a VPN is connected.
-- **VIGI:** found automatically on your Wi-Fi; the search reads the camera's own recordings.
-- **Hikvision:** cameras and recorders are found on your Wi-Fi; the search lists and downloads recordings with the admin password, checks each one, then deletes it.
+- **VIGI:** found automatically on your Wi-Fi; the search reads the camera's own recordings. Searches of 2 hours or more start with a quick pass: the camera plays only the moments it marked as motion, and Cat Watch reads the time from the clock printed on the video. Then all the footage is checked as usual. In a test on our cameras, motion detection marked 7 of 8 cat visits; a small dark cat by a wall at night was missed, which the full check still catches.
+- **Hikvision:** cameras and recorders are found on your Wi-Fi; the search lists and downloads recordings with the admin password, checks each one, then deletes it. If the camera marks events (motion, alarm, line crossing), a quick pass checks those moments first (10 seconds either side), then all the other footage is checked too, so nothing is skipped. A small cat often does not set off motion detection, which is why the full check always follows.
 - **Tapo:** create a *Camera Account* in the Tapo app (camera settings, Advanced settings, Camera account) and use it in Cat Watch.
-  Searching the memory card also needs the Tapo account password (uses the unofficial `pytapo` library; untested on a real Tapo).
+  Searching the memory card also needs the Tapo account password (uses the unofficial `pytapo` library; untested on a real Tapo). The camera's motion events are downloaded and checked first, then the rest of the footage.
 - **Others (Eufy etc.):** download clips from the camera's app and use *Check video files*. Live watching works if the camera offers an RTSP stream.
 
 ## Limits

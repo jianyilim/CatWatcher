@@ -87,13 +87,16 @@ def stop_live(cid, forget=True):
 # ---------- searching past recordings ----------
 def sfile(cid): return os.path.join(OUT, f'search_{cid}.json')
 
-def start_search(cid, frm, to, auto=False):
+def start_search(cid, frm, to, auto=False, events_only=False):
     stop_search(cid, note=False)
     env = dict(os.environ, CATWATCH_HOME=HOME)
     S.write_json(sfile(cid), {'status': 'running', 'from': frm, 'to': to, 'pos': frm, 'found': 0, 'msg': 'Starting...',
-               'auto': auto, 'activity': [[time.time(), ('Keeping up: checking new recordings ' if auto else 'Search started: ') + f'{fmt(frm)} to {fmt(to)}']]})
+               'auto': auto, 'events_only': events_only,
+               'activity': [[time.time(), ('Keeping up: checking new recordings ' if auto else 'Quick check started (motion moments only): ' if events_only
+                                           else 'Search started: ') + f'{fmt(frm)} to {fmt(to)}']]})
     logf = open(os.path.join(OUT, f'search_{cid}.out'), 'a')
-    search[cid] = subprocess.Popen([sys.executable, os.path.join(HERE, 'agent.py'), '--out', OUT, '--cam', cid, '--from', str(frm), '--to', str(to)],
+    search[cid] = subprocess.Popen([sys.executable, os.path.join(HERE, 'agent.py'), '--out', OUT, '--cam', cid, '--from', str(frm), '--to', str(to)]
+                                   + (['--events-only'] if events_only else []),
                                    cwd=HERE, env=env, stdout=logf, stderr=logf)
     logf.close()
 
@@ -145,6 +148,7 @@ def update_checked():
         for x in c['cams']:
             d = search_info(x['id'])
             if not d or 'from' not in d or 'pos' not in d: continue
+            if d.get('events_only'): continue             # a motion-only check skips footage, so it never counts as checked
             base = marks.get(ckey(x)) or start
             if d['from'] > base + 120: continue           # this search began after a stretch nobody has checked
             reach = d['pos']
@@ -419,10 +423,12 @@ def do_search(d):
             else: notes.append(f'{x["name"]}: add the Tapo account password (Cameras section) to search its recordings')
         else: notes.append(f'{x["name"]}: this camera type cannot be searched directly. Download its clips and use Check video files')
     if not ready: return {'ok': False, 'msg': ' · '.join(notes)}
-    for x in ready: paused.discard(x['id']); start_search(x['id'], frm, to)
+    only = bool(d.get('events_only'))
+    for x in ready: paused.discard(x['id']); start_search(x['id'], frm, to, events_only=only)
     chosen = ready
     names = ' and '.join(x['name'] for x in chosen)
-    msg = f'Searching {names}: {fmt(frm)} to {fmt(to)} ({(to - frm) / 3600:.1f} hours of recordings each).' + (' ' + ' · '.join(notes) if notes else '')
+    msg = (f'Quick check of {names}: only the moments the camera marked as motion, {fmt(frm)} to {fmt(to)}.' if only else
+           f'Searching {names}: {fmt(frm)} to {fmt(to)} ({(to - frm) / 3600:.1f} hours of recordings each).') + (' ' + ' · '.join(notes) if notes else '')
     return {'ok': True, 'msg': msg}
 
 def status():

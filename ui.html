@@ -183,7 +183,8 @@ details.more summary{cursor:pointer}
 footer{margin-top:32px;font-size:13px;color:var(--t3)}
 
 /* viewer */
-#lb{position:fixed;inset:0;background:rgba(9,9,10,.92);display:none;z-index:9;color:#ededf0}
+#lb{position:fixed;inset:0;background:rgba(9,9,10,.96);display:none;z-index:100;color:#ededf0}
+body.lbopen{overflow:hidden}
 #lb .lw{position:absolute;inset:0;display:grid;grid-template-columns:1fr 320px;gap:16px;padding:16px}
 @media(max-width:820px){#lb .lw{grid-template-columns:1fr;grid-template-rows:1fr auto;overflow:auto}}
 #lb .ib{display:flex;align-items:center;justify-content:center;min-height:0}
@@ -244,6 +245,7 @@ footer{margin-top:32px;font-size:13px;color:var(--t3)}
       <div><label class="l">Cameras</label><div class="chips" id="ticks"></div></div>
       <div class="go"><button class="btn" id="sbtn" style="width:100%">Search</button></div>
     </div>
+    <label class="keep" style="margin:14px 0 0"><input type="checkbox" id="evonly"><span><b>Quick check: motion moments only</b><span class="kh">Much faster: checks only the moments the camera marked as motion. A cat that did not set off motion detection can be missed, so it does not count as checked and "Keep checking" still goes through everything</span></span></label>
     <details class="more"><summary>Admin password is different from the camera password</summary>
       <div style="margin-top:10px;max-width:320px"><input type="password" id="spw" autocomplete="off" placeholder="Admin password"></div></details>
     <div id="smsg"></div>
@@ -494,7 +496,7 @@ function openLb(i,keep){
   const earlier=order==='new'?i+1:i-1, later=order==='new'?i-1:i+1;
   $('lbprev').disabled=earlier<0||earlier>=shown.length; $('lbnext').disabled=later<0||later>=shown.length;
   $('lbprev').onclick=()=>openLb(earlier); $('lbnext').onclick=()=>openLb(later);
-  $('lb').style.display='block';
+  $('lb').style.display='block';document.body.classList.add('lbopen');
 }
 let clipTimer=null;
 const SPAN_LABEL={5:'±5 seconds',10:'±10 seconds',30:'±30 seconds',60:'±1 minute',120:'±2 minutes'}, SPAN_SHORT={5:'±5s',10:'±10s',30:'±30s',60:'±1m',120:'±2m'};
@@ -524,7 +526,7 @@ async function showClip(x){
   wire();
   $('lbvid').onclick=async()=>{box.innerHTML='<div class="vc"><div class="hd"><span>Video</span></div><div class="doing"><span class="spin"></span><span>Starting</span></div></div>'; await api('/api/clip',{file:x.file,span}); showClip(x);};
 }
-function closeLb(){clearTimeout(clipTimer);$('lb').style.display='none';lbi=-1;render();}
+function closeLb(){clearTimeout(clipTimer);$('lb').style.display='none';document.body.classList.remove('lbopen');lbi=-1;render();}
 $('lbclose').onclick=closeLb;
 $('lb').onclick=e=>{if(e.target.classList.contains('ib'))closeLb();};
 document.addEventListener('keydown',e=>{if(lbi<0)return;if(e.key==='Escape')closeLb();if(e.key==='ArrowLeft')$('lbprev').click();if(e.key==='ArrowRight')$('lbnext').click();});
@@ -604,7 +606,7 @@ $('sbtn').onclick=async()=>{
   if(st.cams.some(c=>c.search&&c.search.status==='running')){await api('/api/search_stop',{});$('smsg').innerHTML='';refresh();return;}
   const ids=(st.cams||[]).map(c=>c.id).filter(id=>ticked[id]!==false);
   if(!ids.length){$('smsg').innerHTML='<div class="msg err">Tick at least one camera to search</div>';return;}
-  const r=await api('/api/search',{from:$('sfrom').value,to:$('sto').value,ids,password:$('spw').value});
+  const r=await api('/api/search',{from:$('sfrom').value,to:$('sto').value,ids,password:$('spw').value,events_only:$('evonly').checked});
   $('spw').value=''; $('smsg').innerHTML='<div class="msg '+(r.ok?'ok':'err')+'">'+esc(r.msg)+'</div>';
   refresh(); refreshSnaps();
 };
